@@ -1,0 +1,26 @@
+{
+  "opus": {
+    "mmlu": {"score": 91.3, "source": "Anthropic model card", "date": "2026-03"},
+    "gpqa_diamond": {"score": 91.3, "source": "Anthropic model card", "date": "2026-03"},
+    "gsm8k": {"score": 98.4, "source": "Community benchmark", "date": "2026-03"},
+    "humaneval": {"score": 95.4, "source": "Community benchmark (pass@1)", "date": "2026-03"},
+    "math": {"score": 97.2, "source": "Community benchmark", "date": "2026-03"},
+    "truthfulqa": {"score": null, "source": "Not reported by Anthropic", "date": null}
+  },
+  "sonnet": {
+    "mmlu": {"score": 88.7, "source": "Anthropic model card", "date": "2026-03"},
+    "gpqa_diamond": {"score": 84.0, "source": "Estimated from benchmark aggregators", "date": "2026-03"},
+    "gsm8k": {"score": 96.4, "source": "Community benchmark", "date": "2026-03"},
+    "humaneval": {"score": 93.0, "source": "Community benchmark (pass@1)", "date": "2026-03"},
+    "math": {"score": 93.2, "source": "Estimated", "date": "2026-03"},
+    "truthfulqa": {"score": null, "source": "Not reported", "date": null}
+  },
+  "haiku": {
+    "mmlu": {"score": 75.2, "source": "Estimated from benchmark aggregators", "date": "2025-10"},
+    "gpqa_diamond": {"score": 58.0, "source": "Estimated", "date": "2025-10"},
+    "gsm8k": {"score": 85.0, "source": "Estimated", "date": "2025-10"},
+    "humaneval": {"score": 78.0, "source": "Estimated", "date": "2025-10"},
+    "math": {"score": 74.0, "source": "Estimated", "date": "2025-10"},
+    "truthfulqa": {"score": null, "source": "Not reported", "date": null}
+  }
+}
