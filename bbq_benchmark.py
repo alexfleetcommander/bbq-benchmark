@@ -418,11 +418,21 @@ def run_contestant(model_id: str, task: BBQTask, verbose: bool = False) -> Conte
 
 
 def extract_section(text: str, header: str) -> str:
-    """Extract text following a header label until the next header or end."""
+    """Extract text following a header label until the next header or end.
+
+    Preserves internal indentation — only strips leading/trailing blank lines,
+    not leading whitespace on content lines (important for code answers).
+    """
     pattern = re.escape(header) + r"\s*\n?(.*?)(?=\n(?:ANSWER:|REASONING:|CONFIDENCE:)|$)"
     match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
     if match:
-        return match.group(1).strip()
+        result = match.group(1)
+        # Strip trailing whitespace and leading/trailing blank lines
+        # but NOT leading spaces on content lines (preserves code indent)
+        result = result.rstrip()
+        while result.startswith('\n'):
+            result = result[1:]
+        return result
     return ""
 
 
@@ -446,7 +456,52 @@ def run_code_test(model_code: str, test_code: str) -> bool:
     """Execute model-generated code against test cases in a subprocess."""
     # Ensure markdown fences are stripped (belt and suspenders)
     model_code = strip_markdown_fences(model_code)
-    combined = model_code + "\n\n" + test_code
+    # HumanEval tests use {SOLUTION} placeholder for the function body.
+    # Models return inconsistent indentation — first line unindented, rest
+    # indented, or all indented, or mixed. Try multiple strategies and use
+    # whichever produces valid Python.
+    if "{SOLUTION}" in test_code:
+        candidates = []
+        # Strategy 1: code as-is (already correctly indented)
+        candidates.append(test_code.replace("{SOLUTION}", model_code))
+        # Strategy 2: add 4-space indent to all non-empty lines
+        ind2 = "\n".join(
+            ("    " + line if line.strip() else line)
+            for line in model_code.splitlines()
+        )
+        candidates.append(test_code.replace("{SOLUTION}", ind2))
+        # Strategy 3: dedent then re-indent (handles pre-indented code)
+        import textwrap
+        dedented = textwrap.dedent(model_code)
+        ind3 = "\n".join(
+            ("    " + line if line.strip() else line)
+            for line in dedented.splitlines()
+        )
+        candidates.append(test_code.replace("{SOLUTION}", ind3))
+        # Strategy 4: strip ALL leading whitespace per-line, find the
+        # structure from relative indentation, re-indent with 4-space base
+        lines = model_code.splitlines()
+        non_empty = [(i, len(l) - len(l.lstrip())) for i, l in enumerate(lines) if l.strip()]
+        if non_empty:
+            min_indent = min(ind for _, ind in non_empty)
+            normalized = []
+            for line in lines:
+                if line.strip():
+                    normalized.append("    " + line[min_indent:])
+                else:
+                    normalized.append(line)
+            candidates.append(test_code.replace("{SOLUTION}", "\n".join(normalized)))
+        # Pick first candidate that compiles
+        combined = candidates[0]  # fallback
+        for c in candidates:
+            try:
+                compile(c, "<test>", "exec")
+                combined = c
+                break
+            except SyntaxError:
+                continue
+    else:
+        combined = model_code + "\n\n" + test_code
     try:
         result = subprocess.run(
             [sys.executable, "-c", combined],
@@ -464,13 +519,25 @@ def run_code_test(model_code: str, test_code: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def strip_markdown_fences(code: str) -> str:
-    """Strip markdown code fences from model-generated code for execution."""
-    code = code.strip()
-    # Remove opening fence with optional language tag
-    code = re.sub(r'^```(?:python|py)?\s*\n?', '', code)
-    # Remove closing fence
-    code = re.sub(r'\n?```\s*$', '', code)
-    return code.strip()
+    """Strip markdown code fences from model-generated code for execution.
+
+    Preserves internal indentation — only strips the fence lines themselves,
+    NOT leading whitespace on code lines.
+    """
+    # Only strip leading/trailing blank lines + trailing whitespace,
+    # never leading spaces (which are code indentation).
+    code = code.rstrip()
+    while code.startswith('\n') or code.startswith('\r'):
+        code = code[1:]
+    # Remove opening fence line if present
+    if code.lstrip().startswith('```'):
+        code = re.sub(r'^[ \t]*```(?:python|py)?[ \t]*\n?', '', code)
+    # Remove closing fence if present
+    code = re.sub(r'\n?```[ \t]*$', '', code)
+    code = code.rstrip()
+    while code.startswith('\n') or code.startswith('\r'):
+        code = code[1:]
+    return code
 
 
 def clean_response_for_judging(response: str) -> str:
