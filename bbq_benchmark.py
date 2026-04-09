@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import random
@@ -24,6 +25,39 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+
+# ---------------------------------------------------------------------------
+# Graceful interruption support
+# ---------------------------------------------------------------------------
+
+_interrupted = False
+_checkpoint_state = {"output_dir": None, "state": None}
+
+
+def _sigint_handler(signum, frame):
+    global _interrupted
+    if _interrupted:
+        # Second Ctrl+C — hard exit
+        print("\nForce quit.")
+        sys.exit(1)
+    _interrupted = True
+    print("\n\n*** Ctrl+C received — finishing current task and saving checkpoint... ***")
+    print("*** Press Ctrl+C again to force quit. ***")
+
+
+def check_interrupted(output_dir=None, state=None):
+    """Check if user requested interruption. If so, save and exit."""
+    if not _interrupted:
+        return
+    if output_dir and state:
+        save_checkpoint(output_dir, state)
+        cp_path = output_dir / "checkpoint.json"
+        print(f"\nCheckpoint saved at {cp_path}")
+        print(f"Resume with: --resume {cp_path}")
+    else:
+        print("\nExiting without checkpoint (no state to save).")
+    sys.exit(0)
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +220,7 @@ class BBQTask:
     difficulty: str = "standard"
     has_executable_test: bool = False
     test_code: Optional[str] = None
+    entry_point: Optional[str] = None
 
 
 @dataclass
@@ -365,6 +400,7 @@ def load_tasks(task_file: str) -> list[BBQTask]:
             difficulty=t.get("difficulty", "standard"),
             has_executable_test=t.get("has_executable_test", False),
             test_code=t.get("test_code"),
+            entry_point=t.get("entry_point"),
         ))
     return tasks
 
@@ -373,9 +409,21 @@ def load_tasks(task_file: str) -> list[BBQTask]:
 # Model runner
 # ---------------------------------------------------------------------------
 
+HUMANEVAL_PROMPT_TEMPLATE = """\
+Complete the following Python function. Return ONLY the complete function (including \
+the provided signature and docstring). Do not include any explanation, test code, or \
+markdown fencing — output raw Python code only.
+
+{prompt}"""
+
+
 def run_contestant(model_id: str, task: BBQTask, verbose: bool = False) -> ContestantResponse:
     """Run a single evaluation task against a model via claude CLI."""
-    prompt = CONTESTANT_PROMPT_TEMPLATE.format(prompt=task.prompt)
+    # Use simplified prompt for HumanEval tasks (code-only response)
+    if task.source == "humaneval" and task.entry_point:
+        prompt = HUMANEVAL_PROMPT_TEMPLATE.format(prompt=task.prompt)
+    else:
+        prompt = CONTESTANT_PROMPT_TEMPLATE.format(prompt=task.prompt)
 
     cmd = [
         "claude", "-p", prompt,
@@ -387,7 +435,8 @@ def run_contestant(model_id: str, task: BBQTask, verbose: bool = False) -> Conte
     start_time = time.time()
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=180
+            cmd, capture_output=True, text=True, timeout=180,
+            encoding="utf-8", errors="replace",
         )
         elapsed_ms = (time.time() - start_time) * 1000
         raw_output = result.stdout.strip()
@@ -442,9 +491,12 @@ def extract_confidence(text: str) -> float:
 # Code test runner
 # ---------------------------------------------------------------------------
 
-def run_code_test(model_code: str, test_code: str) -> bool:
-    """Execute model-generated code against test cases in a subprocess."""
-    # Ensure markdown fences are stripped (belt and suspenders)
+def run_code_test(model_code: str, test_code: str, entry_point: str = None) -> bool:
+    """Execute model-generated code against test cases in a subprocess.
+
+    For HumanEval tasks, entry_point is provided and test_code contains
+    check(candidate) + check(entry_point) call.
+    """
     model_code = strip_markdown_fences(model_code)
     combined = model_code + "\n\n" + test_code
     try:
@@ -452,7 +504,9 @@ def run_code_test(model_code: str, test_code: str) -> bool:
             [sys.executable, "-c", combined],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
         )
         return result.returncode == 0
     except (subprocess.TimeoutExpired, Exception):
@@ -519,7 +573,10 @@ def run_judge(
     ]
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=90,
+            encoding="utf-8", errors="replace",
+        )
         raw = result.stdout.strip()
     except subprocess.TimeoutExpired:
         raw = ""
@@ -530,7 +587,10 @@ def run_judge(
         if verbose:
             print(f"      Judge {persona_name} parse failed, retrying...")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=90,
+                encoding="utf-8", errors="replace",
+            )
             raw = result.stdout.strip()
         except subprocess.TimeoutExpired:
             raw = ""
@@ -1012,6 +1072,18 @@ def print_report(results_file: str):
 # Main pipeline
 # ---------------------------------------------------------------------------
 
+def format_eta(seconds: float) -> str:
+    """Format seconds into human-readable ETA string."""
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    elif seconds < 3600:
+        return f"{seconds/60:.0f}m{seconds%60:.0f}s"
+    else:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        return f"{h}h{m:02d}m"
+
+
 def main():
     args = parse_args()
 
@@ -1019,6 +1091,9 @@ def main():
     if args.report:
         print_report(args.report)
         return
+
+    # Install SIGINT handler
+    signal.signal(signal.SIGINT, _sigint_handler)
 
     # Setup
     output_dir = Path(args.output_dir)
@@ -1033,10 +1108,9 @@ def main():
     # Step 1: Load tasks
     tasks = load_tasks(args.tasks)
     print(f"\n[1/7] Loaded {len(tasks)} tasks from {args.tasks}")
-    for cat in CATEGORIES:
+    for cat in set(t.category for t in tasks):
         count = sum(1 for t in tasks if t.category == cat)
-        if count > 0:
-            print(f"       {cat}: {count} tasks")
+        print(f"       {cat}: {count} tasks")
 
     # Step 2: Resolve models
     models = {}
@@ -1045,12 +1119,13 @@ def main():
         if m_lower in MODELS:
             models[m_lower] = MODELS[m_lower]
         else:
-            # Treat as a raw model ID
             models[m] = m
     print(f"\n[2/7] Models: {list(models.keys())}")
     print(f"       Judges: {args.judges} per response (model: {args.judge_model})")
-    total_calls = len(tasks) * len(models) + len(tasks) * len(models) * args.judges
-    print(f"       Estimated CLI calls: {total_calls}")
+    total_contestant_calls = len(tasks) * len(models)
+    total_judge_calls = total_contestant_calls * args.judges
+    total_calls = total_contestant_calls + total_judge_calls
+    print(f"       Estimated CLI calls: {total_calls} ({total_contestant_calls} contestant + {total_judge_calls} judge)")
 
     # Load checkpoint if resuming (auto-detect if not explicitly given)
     checkpoint = {}
@@ -1074,15 +1149,24 @@ def main():
         }
         print(f"       Resuming: {len(completed_responses)} responses, {len(completed_judgments)} judgments cached")
 
+    # Build shared checkpoint state (mutated throughout the run)
+    response_log = list(checkpoint.get("responses", []))
+    judge_log = list(checkpoint.get("judgments", []))
+    cp_state = {"responses": response_log, "judgments": judge_log}
+
     # Step 3: Run contestants
     print(f"\n[3/7] Running contestant evaluations...")
     responses = {}
-    response_log = list(checkpoint.get("responses", []))
+    contestant_start = time.time()
+    contestant_times = []  # track per-task times for ETA
+    total_to_run = len(models) * len(tasks)
+
     for mi, (model_name, model_id) in enumerate(models.items()):
         for ti, task in enumerate(tasks):
             key = (model_name, task.task_id)
+            task_num = mi * len(tasks) + ti + 1
+
             if key in completed_responses:
-                # Rebuild from checkpoint
                 cached = completed_responses[key]
                 responses[key] = ContestantResponse(
                     model_id=model_id,
@@ -1096,9 +1180,19 @@ def main():
                 )
                 continue
 
-            progress = f"  [{mi*len(tasks)+ti+1}/{len(models)*len(tasks)}]"
-            print(f"{progress} {model_name} -> {task.task_id} ({task.category})...", end="", flush=True)
+            # Check for interruption before starting new task
+            check_interrupted(output_dir, cp_state)
 
+            # ETA calculation
+            eta_str = ""
+            if contestant_times:
+                avg_time = sum(contestant_times) / len(contestant_times)
+                remaining = total_to_run - task_num
+                eta_str = f" ETA: {format_eta(avg_time * remaining)}"
+
+            print(f"  [{task_num}/{total_to_run}] {model_name} -> {task.task_id} ({task.category}){eta_str}...", end="", flush=True)
+
+            task_start = time.time()
             try:
                 response = run_contestant(model_id, task, verbose=args.verbose)
             except Exception as e:
@@ -1113,18 +1207,25 @@ def main():
                     latency_ms=0,
                 )
 
-            # Run code test if applicable — strip markdown fences first
-            if task.has_executable_test and task.test_code and response.answer:
-                cleaned_code = strip_markdown_fences(response.answer)
-                response.test_passed = run_code_test(cleaned_code, task.test_code)
-                test_status = "PASS" if response.test_passed else "FAIL"
-                print(f" done (test: {test_status})")
+            # Run code test if applicable
+            if task.has_executable_test and task.test_code:
+                code_to_test = response.full_text if task.entry_point else response.answer
+                if code_to_test:
+                    response.test_passed = run_code_test(
+                        code_to_test, task.test_code, entry_point=task.entry_point
+                    )
+                    test_status = "PASS" if response.test_passed else "FAIL"
+                    print(f" done (test: {test_status})")
+                else:
+                    response.test_passed = False
+                    print(f" done (test: FAIL - no code)")
             else:
                 print(" done")
 
+            contestant_times.append(time.time() - task_start)
             responses[key] = response
 
-            # Checkpoint
+            # Checkpoint immediately
             resp_data = {
                 "model": model_name,
                 "task_id": task.task_id,
@@ -1136,7 +1237,10 @@ def main():
                 "test_passed": response.test_passed,
             }
             response_log.append(resp_data)
-            save_checkpoint(output_dir, {"responses": response_log, "judgments": list(checkpoint.get("judgments", []))})
+            save_checkpoint(output_dir, cp_state)
+
+    contestant_elapsed = time.time() - contestant_start
+    print(f"       Contestant phase: {format_eta(contestant_elapsed)}")
 
     # Step 4: Mutations (if enabled)
     mutation_responses = {}
@@ -1150,6 +1254,7 @@ def main():
 
         for model_name, model_id in models.items():
             for orig_id, mtask in mut_tasks:
+                check_interrupted(output_dir, cp_state)
                 print(f"  {model_name} -> {mtask.task_id}...", end="", flush=True)
                 try:
                     resp = run_contestant(model_id, mtask, verbose=args.verbose)
@@ -1170,7 +1275,9 @@ def main():
     all_scores = {}
     all_raw_judge_data = {}
     persona_list = list(JUDGE_PERSONAS.items())
-    judge_log = list(checkpoint.get("judgments", []))
+    judge_start = time.time()
+    judge_times = []
+    total_to_judge = len(responses)
 
     for ri, ((model_name, task_id), response) in enumerate(responses.items()):
         key = (model_name, task_id)
@@ -1194,13 +1301,24 @@ def main():
             all_raw_judge_data[key] = all_scores[key].all_judge_scores
             continue
 
+        # Check for interruption before starting new judging panel
+        check_interrupted(output_dir, cp_state)
+
         task = next((t for t in tasks if t.task_id == task_id), None)
         if not task:
             continue
 
-        cleaned = clean_response_for_judging(response.full_text)
-        print(f"  [{ri+1}/{len(responses)}] Judging {model_name}/{task_id}...", end="", flush=True)
+        # ETA calculation
+        eta_str = ""
+        if judge_times:
+            avg_time = sum(judge_times) / len(judge_times)
+            remaining = total_to_judge - (ri + 1)
+            eta_str = f" ETA: {format_eta(avg_time * remaining)}"
 
+        cleaned = clean_response_for_judging(response.full_text)
+        print(f"  [{ri+1}/{total_to_judge}] Judging {model_name}/{task_id}{eta_str}...", end="", flush=True)
+
+        panel_start = time.time()
         judge_scores = []
         for j_idx in range(args.judges):
             pname, pdesc = persona_list[j_idx % len(persona_list)]
@@ -1227,16 +1345,20 @@ def main():
         final = compute_final_score(judge_scores)
         all_scores[key] = final
         all_raw_judge_data[key] = final.all_judge_scores
+        judge_times.append(time.time() - panel_start)
         print(f" score: {final.normalized_score}")
 
-        # Checkpoint
+        # Checkpoint immediately after each judge panel
         judge_data = {
             "model": model_name,
             "task_id": task_id,
             "judges": final.all_judge_scores,
         }
         judge_log.append(judge_data)
-        save_checkpoint(output_dir, {"responses": response_log, "judgments": judge_log})
+        save_checkpoint(output_dir, cp_state)
+
+    judge_elapsed = time.time() - judge_start
+    print(f"       Judge phase: {format_eta(judge_elapsed)}")
 
     # Step 5b: Judge mutation responses
     mutation_scores = {}
@@ -1244,6 +1366,7 @@ def main():
     if args.mutations and mutation_responses:
         print("  Judging mutation responses...")
         for (model_name, orig_task_id), resp in mutation_responses.items():
+            check_interrupted(output_dir, cp_state)
             task = next((t for t in tasks if t.task_id == orig_task_id), None)
             if not task:
                 continue
@@ -1288,6 +1411,34 @@ def main():
         "task_file": args.tasks,
     }
 
+    # HumanEval pass/fail summary (standard scoring)
+    humaneval_tasks = [t for t in tasks if t.source == "humaneval"]
+    if humaneval_tasks:
+        for model_name in models:
+            passed = 0
+            total = 0
+            for t in humaneval_tasks:
+                key = (model_name, t.task_id)
+                resp_data = completed_responses.get(key)
+                if resp_data is None:
+                    # Check the response_log for this run
+                    for r in response_log:
+                        if r["model"] == model_name and r["task_id"] == t.task_id:
+                            resp_data = r
+                            break
+                if resp_data:
+                    total += 1
+                    if resp_data.get("test_passed"):
+                        passed += 1
+            if total > 0:
+                pct = round(100 * passed / total, 1)
+                results.setdefault("humaneval_scores", {})[model_name] = {
+                    "passed": passed,
+                    "total": total,
+                    "pass_rate": pct,
+                }
+                print(f"       HumanEval standard score ({model_name}): {passed}/{total} ({pct}%)")
+
     # Generate comparison table
     comparison = generate_comparison_table(results)
     results["comparison_table"] = comparison
@@ -1298,44 +1449,66 @@ def main():
     # Step 7: Write output
     print(f"\n[7/7] Writing results to {output_dir}/")
 
-    # Main results JSON
     results_path = output_dir / "results.json"
     with open(results_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, default=str)
     print(f"  -> results.json")
 
-    # Comparison table markdown
     comp_path = output_dir / "comparison_table.md"
     with open(comp_path, "w", encoding="utf-8") as f:
         f.write(comparison)
     print(f"  -> comparison_table.md")
 
-    # Anti-gaming analysis
     ag_path = output_dir / "anti_gaming_analysis.md"
     with open(ag_path, "w", encoding="utf-8") as f:
         f.write(anti_gaming)
     print(f"  -> anti_gaming_analysis.md")
 
-    # Summary report
     report = generate_summary_report(results, comparison, anti_gaming)
     report_path = output_dir / "bbq_benchmark_report.md"
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report)
     print(f"  -> bbq_benchmark_report.md")
 
-    # Clean up checkpoint
+    # Write progress log
+    progress_path = output_dir / "progress.log"
+    with open(progress_path, "w", encoding="utf-8") as f:
+        f.write(f"BBQ Benchmark Run — {datetime.now(timezone.utc).isoformat()}\n")
+        f.write(f"Tasks: {len(tasks)} | Models: {list(models.keys())}\n")
+        f.write(f"Contestant phase: {format_eta(contestant_elapsed)}\n")
+        f.write(f"Judge phase: {format_eta(judge_elapsed)}\n")
+        f.write(f"Total: {format_eta(contestant_elapsed + judge_elapsed)}\n\n")
+        for r in response_log:
+            test_str = ""
+            if r.get("test_passed") is not None:
+                test_str = f" test={'PASS' if r['test_passed'] else 'FAIL'}"
+            f.write(f"{r['model']} | {r['task_id']}{test_str}\n")
+    print(f"  -> progress.log")
+
+    # Clean up checkpoint on successful completion
     cp_path = output_dir / "checkpoint.json"
     if cp_path.exists():
         cp_path.unlink()
 
     # Print summary
+    total_elapsed = contestant_elapsed + judge_elapsed
     print("\n" + "=" * 60)
     print("  RESULTS SUMMARY")
     print("=" * 60)
     for r in results["ranking"]:
         print(f"  #{r['rank']}  {r['model']:>8s}  BBQ Score: {r['bbq_score']}")
+
+    # Print HumanEval standard scores
+    if results.get("humaneval_scores"):
+        print()
+        print("  HUMANEVAL STANDARD SCORES")
+        print("  " + "-" * 40)
+        for model_name, he_data in results["humaneval_scores"].items():
+            print(f"  {model_name:>8s}: {he_data['passed']}/{he_data['total']} ({he_data['pass_rate']}%)")
+
     print("=" * 60)
-    print(f"\nFull results: {results_path}")
+    print(f"Total time: {format_eta(total_elapsed)}")
+    print(f"Full results: {results_path}")
 
 
 def generate_summary_report(results: dict, comparison: str, anti_gaming: str) -> str:
